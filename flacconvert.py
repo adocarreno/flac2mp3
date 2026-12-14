@@ -807,6 +807,30 @@ class CoverFinder:
         return None
 
 
+def sniff_image_codec(path: Path) -> Optional[str]:
+    """Return the ffmpeg codec name for an image file, judged by its content.
+
+    The extension cannot be trusted: downloaded art is often WebP saved as
+    "Front.jpg". Returns "mjpeg", "png", "webp", "bmp", "tiff" or None.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return None
+    if head[:3] == b"\xff\xd8\xff":
+        return "mjpeg"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[:2] == b"BM":
+        return "bmp"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    return None
+
+
 def resolve_cover(source_path: Path, mode: str, info: SourceInfo,
                   finder: CoverFinder) -> tuple:
     """Decide where this file's cover art comes from.
@@ -1076,11 +1100,12 @@ def build_ffmpeg_cmd(
 
     if use_external:
         cmd += ["-map", "1:v:0"]
-        suffix = cover_path.suffix.lower()
-        if suffix in (".jpg", ".jpeg", ".png"):
+        # cover_codec is the sniffed content type, never the extension: a WebP
+        # named "Front.jpg" must still be re-encoded. MP4 only carries JPEG/PNG
+        # as cover art, so anything else (or unknown) is re-encoded.
+        if (cover_codec or "").lower() in COVER_COPYABLE_CODECS:
             cmd += ["-c:v", "copy"]
         else:
-            # MP4 only carries JPEG/PNG as cover art; anything else is re-encoded.
             cmd += ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p"]
         cmd += ["-disposition:v:0", "attached_pic"]
         cmd += profile.cover_metadata_flags
@@ -1224,7 +1249,8 @@ def run_job(job: Job, encoder_cfg: EncoderConfig, opts: ConvertOptions,
             sample_rate=target_rate,
             start=job.start, end=job.end,
             cover_kind=cover_kind, cover_path=cover_path,
-            cover_codec=info.cover_codec,
+            cover_codec=(sniff_image_codec(cover_path) if cover_kind == "external"
+                         else info.cover_codec),
             profile=opts.profile,
         )
     except ValueError as e:

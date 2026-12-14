@@ -370,6 +370,31 @@ class TestCommandBuilder(unittest.TestCase):
         self.assertIn("1:v:0", cmd)
         self.assertIn("-disposition:v:0", cmd)
 
+    def test_external_jpeg_cover_is_copied(self):
+        cmd = self._cmd(cover_kind="external", cover_path=Path("/m/cover.jpg"),
+                        cover_codec="mjpeg")
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+
+    def test_external_webp_named_jpg_is_transcoded(self):
+        cmd = self._cmd(cover_kind="external", cover_path=Path("/m/Front.jpg"),
+                        cover_codec="webp")
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "mjpeg")
+
+    def test_sniff_image_codec_reads_content_not_extension(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cases = {
+                "a.jpg": (b"RIFF\x00\x00\x00\x00WEBPVP8 ", "webp"),
+                "b.png": (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00", "mjpeg"),
+                "c.jpg": (b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d", "png"),
+                "d.jpg": (b"garbage-bytes", None),
+            }
+            for name, (data, want) in cases.items():
+                path = Path(d) / name
+                path.write_bytes(data)
+                self.assertEqual(app.sniff_image_codec(path), want, name)
+            self.assertIsNone(app.sniff_image_codec(Path(d) / "missing.jpg"))
+
     def test_external_webp_cover_is_transcoded(self):
         cmd = self._cmd(cover_kind="external", cover_path=Path("/m/cover.webp"))
         self.assertIn("mjpeg", cmd)
@@ -377,8 +402,9 @@ class TestCommandBuilder(unittest.TestCase):
     def test_seek_precedes_the_audio_input_only(self):
         cmd = self._cmd(start=10.0, end=20.0,
                         cover_kind="external", cover_path=Path("/m/cover.jpg"))
-        self.assertLess(cmd.index("-ss"), cmd.index("/in.flac"))
-        self.assertGreater(cmd.index("/m/cover.jpg"), cmd.index("/in.flac"))
+        audio, cover = str(Path("/in.flac")), str(Path("/m/cover.jpg"))
+        self.assertLess(cmd.index("-ss"), cmd.index(audio))
+        self.assertGreater(cmd.index(cover), cmd.index(audio))
         self.assertEqual(cmd[cmd.index("-t") + 1], "10.000000")
 
     def test_negative_duration_is_refused(self):

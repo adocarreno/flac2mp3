@@ -155,6 +155,22 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(len(pics), 1)
         self.assertEqual(pics[0]["codec_name"], "mjpeg")
 
+    def test_webp_saved_as_jpg_is_transcoded(self):
+        make_flac(self.src / "track.flac")
+        make_image(self.src / "cover.png")
+        try:
+            _run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(self.src / "cover.png"),
+                  "-c:v", "libwebp", "-frames:v", "1", "-f", "webp",
+                  str(self.src / "Front.jpg")])
+        except subprocess.CalledProcessError:
+            self.skipTest("no libwebp encoder")
+        (self.src / "cover.png").unlink()
+        done, _ = run_batch([self._item(self.src / "track.flac")], self.out)
+        self.assertEqual(done["successes"], 1, done["failures"])
+        pics = cover_streams(probe(next(self.out.rglob("*.m4a"))))
+        self.assertEqual(len(pics), 1)
+        self.assertEqual(pics[0]["codec_name"], "mjpeg")
+
     # -- CUE splitting --------------------------------------------------
     def _make_disc(self):
         make_image(self.src / "cover.jpg", color="orange")
@@ -283,7 +299,7 @@ class TestEndToEnd(unittest.TestCase):
             ("Rock/AlbumA/1.flac", "Rock/AlbumB/2.flac", "Jazz/AlbumC/3.flac"))]
         done, _ = run_batch(items, self.out, workers=3)
         self.assertEqual(done["successes"], 3, done["failures"])
-        produced = sorted(str(p.relative_to(self.out)) for p in self.out.rglob("*.m4a"))
+        produced = sorted(p.relative_to(self.out).as_posix() for p in self.out.rglob("*.m4a"))
         self.assertEqual(produced, ["Jazz/AlbumC/3.m4a", "Rock/AlbumA/1.m4a",
                                     "Rock/AlbumB/2.m4a"])
 
