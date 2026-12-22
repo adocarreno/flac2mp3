@@ -78,7 +78,8 @@ pip install tkinterdnd2
    cancelled.
 2. **Drag and drop** files or folders onto the window *(needs `tkinterdnd2`)*.
 3. **Options** — where cover art comes from, how many encoders run in parallel,
-   and whether to skip files already converted.
+   whether to skip files already converted, and the output **bitrate** (see
+   below).
 4. **Choose Output Folder** — the source directory structure is mirrored beneath it.
 5. **Convert** — a progress bar, per-row status and a live log track the batch.
 6. **Cancel** — stops every running ffmpeg process; partially written files are
@@ -90,9 +91,45 @@ pip install tkinterdnd2
 
 ## Output
 
-**Encoder.** `libmp3lame` at `-q:a 0` — LAME's highest VBR preset, averaging
-roughly 245 kbps on real music. (A pure test tone compresses far below that;
-don't be alarmed by a low bitrate on synthetic input.)
+**Encoder.** `libmp3lame`.
+
+**Bitrate.** Set with the **Bitrate** slider. The **Variable bitrate (VBR)**
+checkbox switches between two scales. In both, moving right means higher quality
+and larger files.
+
+| Fixed (CBR) | ffmpeg flag |
+|---|---|
+| 96, 128, 160, 192, 256, 320 kbps | `-b:a <n>k` |
+
+| Variable (VBR) | Average | Typical range | ffmpeg flag |
+|---|---|---|---|
+| V0 | ~245 kbps | 220–260 | `-q:a 0` |
+| V1 | ~225 kbps | 190–250 | `-q:a 1` |
+| V2 | ~190 kbps | 170–210 | `-q:a 2` |
+| V3 | ~175 kbps | 150–195 | `-q:a 3` |
+| V4 | ~165 kbps | 140–185 | `-q:a 4` |
+| V5 | ~130 kbps | 120–150 | `-q:a 5` |
+| V6 | ~115 kbps | 100–130 | `-q:a 6` |
+| V7 | ~100 kbps | 80–120 | `-q:a 7` |
+
+The VBR averages are the ones LAME documents for its `-V` presets; actual
+bitrates depend on the music. (A pure test tone compresses far below them, so
+don't be alarmed by a low bitrate on synthetic input.) Ticking or unticking the
+checkbox moves the slider to the nearest bitrate on the other scale, so 320 kbps
+becomes V0 and 128 kbps becomes V5.
+
+The default is **VBR V0**, LAME's highest VBR preset and the usual choice for a
+lossless source. The chosen bitrate is shown in the log when a batch starts and in
+the batch summary.
+
+Because the sample rate is fixed at 44.1 kHz (below), LAME cannot drop to a lower
+rate at 96–128 kbps as it otherwise would. It applies a lower lowpass instead,
+which is fine for most listening.
+
+**Skip files already converted** checks only whether the output file exists. It
+does not check the bitrate, so changing the bitrate and re-running into the same
+folder does not re-encode anything. Choose a new output folder, or untick the
+option, to re-encode at the new bitrate.
 
 **Sample rate.** Always 44 100 Hz, whatever the source contains. A 24/96 FLAC and
 a 16/44.1 FLAC both produce a 44.1 kHz MP3.

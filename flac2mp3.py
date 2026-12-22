@@ -7,7 +7,8 @@ flac2m4a.py: the same queue, CUE splitting, cover-art embedding, mirrored output
 tree, parallel encoding and cancellation.
 
 Differences from the M4A front end:
-  * libmp3lame at VBR V0 (~245 kbps average) instead of AAC
+  * libmp3lame instead of AAC, with a selectable bitrate: CBR 96-320 kbps
+    or LAME VBR V7-V0 (default V0, ~245 kbps average)
   * output is fixed at 16-bit / 44.1 kHz for every source, rather than
     following the source's sample-rate family
   * cover art is written as an ID3v2.3 APIC frame instead of an MP4 atom

@@ -115,6 +115,100 @@ class TestMp3Profile(unittest.TestCase):
         self.assertIs(flac2mp3.MP3_PROFILE, app.MP3_PROFILE)
 
 
+class TestMp3Bitrate(unittest.TestCase):
+    """Bitrate choices: flag mapping, slider stops, profile wiring."""
+
+    def setUp(self):
+        self.cfg = app.EncoderConfig()
+        self.cfg.encoder_flags = ["-c:a", "libmp3lame", "-q:a", "0"]
+
+    def _cmd(self, profile=app.MP3_PROFILE, **kw):
+        return app.build_ffmpeg_cmd(Path("/in.flac"), Path("/out.mp3"), {},
+                                    self.cfg, profile=profile, **kw)
+
+    def _rate_flags(self, cmd):
+        i = cmd.index("-c:a")
+        return cmd[i:i + 4]
+
+    def test_every_cbr_stop_is_constant_bitrate(self):
+        for kbps in (96, 128, 160, 192, 256, 320):
+            with self.subTest(kbps=kbps):
+                cmd = self._cmd(bitrate=("cbr", kbps))
+                self.assertEqual(self._rate_flags(cmd),
+                                 ["-c:a", "libmp3lame", "-b:a", f"{kbps}k"])
+                self.assertNotIn("-q:a", cmd)
+                self.assertNotIn("-abr", cmd)
+
+    def test_every_vbr_stop_maps_to_lame_v(self):
+        for v in range(8):
+            with self.subTest(v=v):
+                cmd = self._cmd(bitrate=("vbr", v))
+                self.assertEqual(self._rate_flags(cmd),
+                                 ["-c:a", "libmp3lame", "-q:a", str(v)])
+                self.assertNotIn("-b:a", cmd)
+
+    def test_rate_flags_appear_once(self):
+        cmd = self._cmd(bitrate=("cbr", 192))
+        self.assertEqual(cmd.count("-c:a"), 1)
+
+    def test_unsupported_choices_are_rejected(self):
+        for bad in (("cbr", 64), ("cbr", 224), ("vbr", 8), ("vbr", -1), ("abr", 192)):
+            with self.subTest(choice=bad), self.assertRaises(ValueError):
+                self._cmd(bitrate=bad)
+
+    def test_default_is_v0(self):
+        self.assertEqual(app.MP3_PROFILE.default_bitrate, ("vbr", 0))
+        opts = app.ConvertOptions(profile=app.MP3_PROFILE)
+        self.assertEqual(opts.bitrate, ("vbr", 0))
+        self.assertEqual(self._rate_flags(self._cmd(bitrate=opts.bitrate)),
+                         ["-c:a", "libmp3lame", "-q:a", "0"])
+
+    def test_vbr_labels_use_lame_averages(self):
+        expected = {0: 245, 1: 225, 2: 190, 3: 175, 4: 165, 5: 130, 6: 115, 7: 100}
+        for v, avg in expected.items():
+            with self.subTest(v=v):
+                self.assertIn(f"V{v} (~{avg} kbps",
+                              app.describe_mp3_bitrate(("vbr", v)))
+        self.assertEqual(app.describe_mp3_bitrate(("cbr", 320)), "CBR 320 kbps")
+
+    def test_stops_run_from_smallest_to_largest(self):
+        self.assertEqual(app.mp3_stops(False),
+                         [("cbr", k) for k in (96, 128, 160, 192, 256, 320)])
+        self.assertEqual(app.mp3_stops(True), [("vbr", v) for v in range(7, -1, -1)])
+        for vbr in (False, True):
+            kbps = [app.mp3_choice_kbps(c) for c in app.mp3_stops(vbr)]
+            self.assertEqual(kbps, sorted(kbps))
+
+    def test_mode_switch_lands_on_nearest_bitrate(self):
+        cases = {
+            ("cbr", 320): ("vbr", 0),
+            ("cbr", 256): ("vbr", 0),
+            ("cbr", 192): ("vbr", 2),
+            ("cbr", 128): ("vbr", 5),
+            ("cbr", 96): ("vbr", 7),
+            ("vbr", 0): ("cbr", 256),
+            ("vbr", 2): ("cbr", 192),
+            ("vbr", 5): ("cbr", 128),
+            ("vbr", 7): ("cbr", 96),
+        }
+        for src, dst in cases.items():
+            with self.subTest(src=src):
+                self.assertEqual(app.mp3_nearest_stop(src, dst[0] == "vbr"), dst)
+
+    def test_m4a_profile_ignores_bitrate(self):
+        self.assertFalse(app.M4A_PROFILE.has_bitrate_choice)
+        self.cfg.encoder_flags = ["-c:a", "aac", "-q:a", "2"]
+        cmd = app.build_ffmpeg_cmd(Path("/in.flac"), Path("/out.m4a"), {}, self.cfg,
+                                   profile=app.M4A_PROFILE, bitrate=("cbr", 320))
+        self.assertEqual(self._rate_flags(cmd), ["-c:a", "aac", "-q:a", "2"])
+        opts = app.ConvertOptions(profile=app.M4A_PROFILE, bitrate=("cbr", 320))
+        self.assertEqual(opts.bitrate_label(), "")
+
+    def test_no_bitrate_keeps_detected_flags(self):
+        cmd = self._cmd()
+        self.assertEqual(self._rate_flags(cmd), ["-c:a", "libmp3lame", "-q:a", "0"])
+
+
 @unittest.skipUnless(HAVE_LAME, "ffmpeg with libmp3lame not available")
 class TestMp3EndToEnd(unittest.TestCase):
     def setUp(self):
@@ -192,6 +286,45 @@ class TestMp3EndToEnd(unittest.TestCase):
         self.assertEqual(tags.get("title"), "First")
         self.assertEqual(tags.get("track"), "1/3")
         self.assertEqual(tags.get("date"), "1999")
+
+    def _noise_flac(self, path, seconds=4):
+        # Noise, unlike a sine, keeps LAME's VBR presets near their real rates.
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+                        "-i", f"anoisesrc=d={seconds}:c=pink:r=44100:a=0.3",
+                        "-ac", "2", "-c:a", "flac", str(path)],
+                       check=True, stdin=subprocess.DEVNULL)
+
+    def _encode(self, name, bitrate):
+        out = self.out / name
+        out.mkdir(parents=True, exist_ok=True)
+        done, _ = run_batch([self._item(self.src / "noise.flac")], out,
+                            profile=app.MP3_PROFILE, bitrate=bitrate)
+        self.assertEqual(done["successes"], 1, done["failures"])
+        return next(out.rglob("*.mp3"))
+
+    def test_cbr_output_has_the_chosen_bitrate(self):
+        self._noise_flac(self.src / "noise.flac")
+        for kbps in (96, 320):
+            with self.subTest(kbps=kbps):
+                mp3 = self._encode(f"cbr{kbps}", ("cbr", kbps))
+                out = subprocess.run(
+                    ["ffprobe", "-v", "error", "-select_streams", "a:0",
+                     "-show_entries", "stream=bit_rate", "-of", "json", str(mp3)],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+                rate = int(json.loads(out)["streams"][0]["bit_rate"])
+                self.assertEqual(rate, kbps * 1000)
+                # LAME tags a CBR stream "Info", a VBR stream "Xing".
+                head = mp3.read_bytes()[:16384]
+                self.assertIn(b"Info", head)
+                self.assertNotIn(b"Xing", head)
+
+    def test_vbr_output_is_variable_and_scales_with_v(self):
+        self._noise_flac(self.src / "noise.flac")
+        v0 = self._encode("v0", ("vbr", 0))
+        v7 = self._encode("v7", ("vbr", 7))
+        for mp3 in (v0, v7):
+            self.assertIn(b"Xing", mp3.read_bytes()[:16384])
+        self.assertGreater(v0.stat().st_size, v7.stat().st_size * 1.5)
 
     def test_no_m4a_files_are_produced(self):
         make_flac(self.src / "track.flac", seconds=2)

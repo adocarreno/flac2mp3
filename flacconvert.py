@@ -88,6 +88,24 @@ COVER_MODE_ORDER = [
     "embedded_first", "external_first", "embedded_only", "external_only", "none",
 ]
 
+# MP3 bitrate choices, ordered from smallest to largest file.
+# A choice is a (mode, value) tuple: ("cbr", kbps) or ("vbr", lame_quality).
+MP3_CBR_KBPS = (96, 128, 160, 192, 256, 320)
+# LAME -V presets with the average bitrates and typical ranges LAME documents
+# for its VBR modes (from LAME's usage notes; real music varies within the range).
+MP3_VBR_PRESETS = (
+    # (V, average kbps, typical range)
+    (7, 100, "80–120"),
+    (6, 115, "100–130"),
+    (5, 130, "120–150"),
+    (4, 165, "140–185"),
+    (3, 175, "150–195"),
+    (2, 190, "170–210"),
+    (1, 225, "190–250"),
+    (0, 245, "220–260"),
+)
+MP3_DEFAULT_BITRATE = ("vbr", 0)
+
 # Hardware-accelerated *decode* (-hwaccel) applies to video only; it does
 # nothing for a FLAC → AAC audio pipeline, and the probe used to detect it
 # returns success even for a bogus accelerator name. The probe is therefore
@@ -162,11 +180,13 @@ class OutputProfile:
 
     __slots__ = ("key", "app_name", "extension", "muxer", "container_flags",
                  "cover_metadata_flags", "detect_encoder", "target_rate",
-                 "rate_note")
+                 "rate_note", "bitrate_flags", "describe_bitrate",
+                 "default_bitrate")
 
     def __init__(self, key, app_name, extension, muxer, container_flags,
                  detect_encoder, target_rate, rate_note,
-                 cover_metadata_flags=()):
+                 cover_metadata_flags=(), bitrate_flags=None,
+                 describe_bitrate=None, default_bitrate=None):
         self.key = key
         self.app_name = app_name
         self.extension = extension            # ".m4a" / ".mp3"
@@ -176,6 +196,16 @@ class OutputProfile:
         self.target_rate = target_rate        # Optional[int] -> int
         self.rate_note = rate_note
         self.cover_metadata_flags = list(cover_metadata_flags)
+        # Optional user-selectable bitrate. A profile that leaves these as
+        # None keeps the encoder flags chosen at detection time, and the GUI
+        # shows no bitrate control for it.
+        self.bitrate_flags = bitrate_flags        # (choice) -> list of ffmpeg flags
+        self.describe_bitrate = describe_bitrate  # (choice) -> str
+        self.default_bitrate = default_bitrate
+
+    @property
+    def has_bitrate_choice(self) -> bool:
+        return self.bitrate_flags is not None
 
 
 class EncoderConfig:
@@ -275,14 +305,60 @@ def _detect_mp3_encoder(cfg: EncoderConfig, encoders_output: str):
                             "configured with --enable-libmp3lame")
         return
     cfg.encoder = "libmp3lame"
-    # LAME VBR quality 0 is the highest VBR preset (~245 kbps average), the
-    # usual choice when the source is lossless.
-    cfg.encoder_flags = ["-c:a", "libmp3lame", "-q:a", "0"]
+    # Fallback when no bitrate is chosen: LAME VBR quality 0, the highest VBR
+    # preset (~245 kbps average). The GUI normally overrides this per batch
+    # through MP3_PROFILE.bitrate_flags.
+    cfg.encoder_flags = mp3_bitrate_flags(MP3_DEFAULT_BITRATE)
     # Without this ffmpeg hands LAME s32p for a 24-bit source; measured.
     cfg.sample_fmt = "s16p"
     cfg.bit_depth_note = "16-bit input (enforced with -sample_fmt s16p)"
     cfg.hwaccel_label = "CPU"
-    cfg.status_label = "Encoder: libmp3lame (LAME VBR V0, ~245 kbps)"
+    cfg.status_label = "Encoder: libmp3lame (LAME)"
+
+
+def mp3_bitrate_flags(choice) -> list:
+    """ffmpeg flags for a ("cbr", kbps) or ("vbr", V) MP3 choice.
+
+    For libmp3lame, -b:a without -abr is true constant bitrate, and -q:a maps
+    straight onto LAME's -V scale.
+    """
+    mode, value = choice
+    if mode == "cbr" and value in MP3_CBR_KBPS:
+        return ["-c:a", "libmp3lame", "-b:a", f"{value}k"]
+    if mode == "vbr" and any(v == value for v, _, _ in MP3_VBR_PRESETS):
+        return ["-c:a", "libmp3lame", "-q:a", str(value)]
+    raise ValueError(f"unsupported MP3 bitrate choice: {choice!r}")
+
+
+def describe_mp3_bitrate(choice) -> str:
+    mode, value = choice
+    if mode == "cbr":
+        return f"CBR {value} kbps"
+    for v, avg, span in MP3_VBR_PRESETS:
+        if v == value:
+            return f"VBR V{v} (~{avg} kbps, {span})"
+    return f"VBR V{value}"
+
+
+def mp3_choice_kbps(choice) -> int:
+    """Nominal bitrate of a choice, used to map between CBR and VBR stops."""
+    mode, value = choice
+    if mode == "cbr":
+        return value
+    return next(avg for v, avg, _ in MP3_VBR_PRESETS if v == value)
+
+
+def mp3_stops(vbr: bool) -> list:
+    """Slider stops for one mode, smallest file first."""
+    if vbr:
+        return [("vbr", v) for v, _, _ in MP3_VBR_PRESETS]
+    return [("cbr", k) for k in MP3_CBR_KBPS]
+
+
+def mp3_nearest_stop(choice, vbr: bool):
+    """The stop in the other mode closest in bitrate to `choice`."""
+    target = mp3_choice_kbps(choice)
+    return min(mp3_stops(vbr), key=lambda c: abs(mp3_choice_kbps(c) - target))
 
 
 def _probe_hwaccel(system: str) -> tuple:
@@ -961,14 +1037,21 @@ class Job:
 
 
 class ConvertOptions:
-    __slots__ = ("cover_mode", "workers", "skip_existing", "profile")
+    __slots__ = ("cover_mode", "workers", "skip_existing", "profile", "bitrate")
 
     def __init__(self, cover_mode="embedded_first", workers=None,
-                 skip_existing=False, profile=None):
+                 skip_existing=False, profile=None, bitrate=None):
         self.cover_mode = cover_mode
         self.workers = workers or default_worker_count()
         self.skip_existing = skip_existing
         self.profile = profile or M4A_PROFILE
+        # Ignored by profiles without a bitrate choice.
+        self.bitrate = bitrate if bitrate is not None else self.profile.default_bitrate
+
+    def bitrate_label(self) -> str:
+        if self.profile.has_bitrate_choice and self.bitrate is not None:
+            return self.profile.describe_bitrate(self.bitrate)
+        return ""
 
 
 def plan_jobs(items: list, dest_root: Path,
@@ -1065,8 +1148,12 @@ def build_ffmpeg_cmd(
     cover_path: Optional[Path] = None,
     cover_codec: Optional[str] = None,
     profile: "OutputProfile" = None,
+    bitrate=None,
 ) -> list:
     """Build the ffmpeg command for a single conversion.
+
+    `bitrate` is a profile-specific choice (see MP3_PROFILE); when given to a
+    profile that supports it, it replaces the encoder's default rate flags.
 
     Cover art comes from one of two places:
       * "embedded"  — the attached picture already inside the source file
@@ -1120,7 +1207,10 @@ def build_ffmpeg_cmd(
     else:
         cmd += ["-vn"]
 
-    cmd += encoder_cfg.encoder_flags
+    if bitrate is not None and profile.has_bitrate_choice:
+        cmd += profile.bitrate_flags(bitrate)
+    else:
+        cmd += encoder_cfg.encoder_flags
     cmd += ["-ar", str(sample_rate)]
     if encoder_cfg.sample_fmt:
         cmd += ["-sample_fmt", encoder_cfg.sample_fmt]
@@ -1252,6 +1342,7 @@ def run_job(job: Job, encoder_cfg: EncoderConfig, opts: ConvertOptions,
             cover_codec=(sniff_image_codec(cover_path) if cover_kind == "external"
                          else info.cover_codec),
             profile=opts.profile,
+            bitrate=opts.bitrate,
         )
     except ValueError as e:
         return "failed", str(e)
@@ -1381,7 +1472,9 @@ def conversion_worker(
     _post(msg_queue, {"type": "log", "level": "INFO",
                       "text": f"{total} output file(s) planned · "
                               f"{opts.workers} parallel encoder(s) · "
-                              f"cover art: {COVER_MODE_LABELS[opts.cover_mode]}"},
+                              f"cover art: {COVER_MODE_LABELS[opts.cover_mode]}"
+                              + (f" · bitrate: {opts.bitrate_label()}"
+                                 if opts.bitrate_label() else "")},
           essential=True)
 
     state_lock = threading.Lock()
@@ -1535,6 +1628,12 @@ class FlacConverterApp(_TkBase):
         self._cover_mode = tk.StringVar(value=COVER_MODE_LABELS["embedded_first"])
         self._workers_var = tk.IntVar(value=default_worker_count())
         self._skip_existing = tk.BooleanVar(value=False)
+        # Bitrate control (only for profiles that offer one, i.e. MP3).
+        default = self.profile.default_bitrate
+        self._bitrate = default
+        self._vbr_var = tk.BooleanVar(value=bool(default and default[0] == "vbr"))
+        self._bitrate_pos = tk.DoubleVar(value=0)
+        self._batch_bitrate_label = ""
 
         self._build_styles()
         self._build_ui()
@@ -1596,6 +1695,15 @@ class FlacConverterApp(_TkBase):
         style.configure("TSeparator", background=BORDER)
         style.configure("TCheckbutton", background=BG_DARK, foreground=TEXT_PRIMARY)
         style.map("TCheckbutton", background=[("active", BG_DARK)])
+        style.configure("Horizontal.TScale", background=ACCENT, troughcolor=BG_SURFACE,
+                        bordercolor=BORDER, lightcolor=ACCENT, darkcolor=ACCENT,
+                        sliderthickness=14, gripcount=0)
+        style.map("Horizontal.TScale",
+                  background=[("disabled", "#555555"), ("active", "#f08f4f")],
+                  lightcolor=[("disabled", "#555555")],
+                  darkcolor=[("disabled", "#555555")])
+        style.configure("BitrateValue.TLabel", background=BG_DARK, foreground=TEXT_PRIMARY,
+                        font=("", 9, "bold"))
         style.configure("TCombobox", fieldbackground=BG_SURFACE, background=BG_SURFACE,
                         foreground=TEXT_PRIMARY, arrowcolor=TEXT_PRIMARY)
         style.configure("TSpinbox", fieldbackground=BG_SURFACE, background=BG_SURFACE,
@@ -1613,10 +1721,10 @@ class FlacConverterApp(_TkBase):
     # ------------------------------------------------------------------
     def _build_ui(self):
         self.columnconfigure(0, weight=1)
-        for r in range(12):
+        for r in range(14):
             self.rowconfigure(r, weight=0)
-        self.rowconfigure(4, weight=2)   # queue
-        self.rowconfigure(11, weight=1)  # log
+        # The queue and log rows get their weights where they are gridded,
+        # since the optional bitrate row shifts everything below it.
 
         row = 0
         header = ttk.Frame(self, style="Surface.TFrame", padding=(14, 10))
@@ -1672,9 +1780,36 @@ class FlacConverterApp(_TkBase):
         self._skip_check.pack(side="left")
         row += 1
 
+        # --- Bitrate (profiles that offer a choice) ---
+        self._bitrate_scale = None
+        self._vbr_check = None
+        if self.profile.has_bitrate_choice:
+            br = ttk.Frame(self, padding=(14, 8, 14, 0))
+            br.grid(row=row, column=0, sticky="ew")
+            ttk.Label(br, text="Bitrate:", foreground=TEXT_SECONDARY).pack(side="left")
+            self._bitrate_min_label = ttk.Label(br, foreground=TEXT_SECONDARY, width=4,
+                                                anchor="e")
+            self._bitrate_min_label.pack(side="left", padx=(6, 4))
+            self._bitrate_scale = ttk.Scale(br, orient="horizontal", length=220,
+                                            variable=self._bitrate_pos,
+                                            command=self._on_bitrate_slide)
+            self._bitrate_scale.pack(side="left")
+            self._bitrate_max_label = ttk.Label(br, foreground=TEXT_SECONDARY, width=4)
+            self._bitrate_max_label.pack(side="left", padx=(4, 12))
+            self._bitrate_value_label = ttk.Label(br, style="BitrateValue.TLabel",
+                                                  width=30)
+            self._bitrate_value_label.pack(side="left", padx=(0, 12))
+            self._vbr_check = ttk.Checkbutton(br, text="Variable bitrate (VBR)",
+                                              variable=self._vbr_var,
+                                              command=self._on_vbr_toggle)
+            self._vbr_check.pack(side="left")
+            self._apply_bitrate_stops()
+            row += 1
+
         # --- Queue ---
         queue_frame = ttk.Frame(self, padding=(14, 8))
         queue_frame.grid(row=row, column=0, sticky="nsew")
+        self.rowconfigure(row, weight=2)
         queue_frame.rowconfigure(0, weight=1)
         queue_frame.columnconfigure(0, weight=1)
         self._queue_tree = ttk.Treeview(
@@ -1745,11 +1880,11 @@ class FlacConverterApp(_TkBase):
 
         ttk.Separator(self, orient="horizontal").grid(row=row, column=0, sticky="ew")
         row += 1
-        row += 1  # keep the log on the weighted row
 
         # --- Log ---
         log_frame = ttk.Frame(self, padding=(14, 8))
         log_frame.grid(row=row, column=0, sticky="nsew")
+        self.rowconfigure(row, weight=1)
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
         if sys.platform == "win32":
@@ -1790,6 +1925,41 @@ class FlacConverterApp(_TkBase):
             "Please install ffmpeg and ensure it is accessible from the command line.\n\n"
             "Download: https://ffmpeg.org/download.html",
         )
+
+    # ------------------------------------------------------------------
+    # Bitrate control
+    # ------------------------------------------------------------------
+    def _bitrate_stops(self) -> list:
+        return mp3_stops(bool(self._vbr_var.get()))
+
+    def _apply_bitrate_stops(self):
+        """Fit the slider to the current mode and put it on self._bitrate."""
+        stops = self._bitrate_stops()
+        if self._bitrate not in stops:
+            self._bitrate = mp3_nearest_stop(self._bitrate, bool(self._vbr_var.get()))
+        self._bitrate_scale.configure(from_=0, to=len(stops) - 1)
+        self._bitrate_pos.set(stops.index(self._bitrate))
+        if self._vbr_var.get():
+            self._bitrate_min_label.configure(text=f"V{stops[0][1]}")
+            self._bitrate_max_label.configure(text=f"V{stops[-1][1]}")
+        else:
+            self._bitrate_min_label.configure(text=str(stops[0][1]))
+            self._bitrate_max_label.configure(text=str(stops[-1][1]))
+        self._bitrate_value_label.configure(text=self.profile.describe_bitrate(self._bitrate))
+
+    def _on_bitrate_slide(self, _value=None):
+        stops = self._bitrate_stops()
+        idx = max(0, min(len(stops) - 1, int(round(self._bitrate_pos.get()))))
+        if self._bitrate_pos.get() != idx:
+            self._bitrate_pos.set(idx)   # snap to the stop
+        if stops[idx] != self._bitrate:
+            self._bitrate = stops[idx]
+            self._bitrate_value_label.configure(
+                text=self.profile.describe_bitrate(self._bitrate))
+
+    def _on_vbr_toggle(self):
+        self._bitrate = mp3_nearest_stop(self._bitrate, bool(self._vbr_var.get()))
+        self._apply_bitrate_stops()
 
     def _cover_mode_key(self) -> str:
         label = self._cover_mode.get()
@@ -1929,6 +2099,9 @@ class FlacConverterApp(_TkBase):
                        self._clear_btn, self._workers_spin, self._skip_check):
             widget.configure(state=state)
         self._cover_combo.configure(state="readonly" if enabled else "disabled")
+        if self._bitrate_scale is not None:
+            self._bitrate_scale.state(["!disabled"] if enabled else ["disabled"])
+            self._vbr_check.configure(state=state)
 
     # ------------------------------------------------------------------
     # Drag and drop
@@ -2015,7 +2188,9 @@ class FlacConverterApp(_TkBase):
             workers=workers,
             skip_existing=bool(self._skip_existing.get()),
             profile=self.profile,
+            bitrate=self._bitrate,
         )
+        self._batch_bitrate_label = opts.bitrate_label()
 
         self._converting = True
         self._cancel_event.clear()
@@ -2247,6 +2422,9 @@ class FlacConverterApp(_TkBase):
                               "SUMMARY_INFO")
         self._log_text.insert("end", f"  Encoder         : {msg.get('hwaccel', 'CPU')}\n",
                               "SUMMARY_INFO")
+        if self._batch_bitrate_label:
+            self._log_text.insert("end", f"  Bitrate         : {self._batch_bitrate_label}\n",
+                                  "SUMMARY_INFO")
 
         if failures:
             shown = failures[:200]
@@ -2267,7 +2445,9 @@ class FlacConverterApp(_TkBase):
         self._log_history.append(f"\nBATCH {status}\n")
         self._log_history.append(
             f"  planned={total} ok={successes} skipped={skipped} "
-            f"failed={len(failures)} elapsed={mins}m{secs:02d}s\n")
+            f"failed={len(failures)} elapsed={mins}m{secs:02d}s"
+            + (f" bitrate={self._batch_bitrate_label}" if self._batch_bitrate_label else "")
+            + "\n")
         for label, reason in failures:
             self._log_history.append(f"  FAILED  {label}\n          {reason}\n")
 
@@ -2300,6 +2480,9 @@ MP3_PROFILE = OutputProfile(
     cover_metadata_flags=["-metadata:s:v", "title=Album cover",
                           "-metadata:s:v", "comment=Cover (front)"],
     detect_encoder=_detect_mp3_encoder,
+    bitrate_flags=mp3_bitrate_flags,
+    describe_bitrate=describe_mp3_bitrate,
+    default_bitrate=MP3_DEFAULT_BITRATE,
     target_rate=fixed_44100_rate,
     rate_note="Output is fixed at 16-bit/44.1 kHz for every source.",
 )
